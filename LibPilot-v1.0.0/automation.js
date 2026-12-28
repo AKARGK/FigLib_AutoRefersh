@@ -70,11 +70,57 @@
     /unable to leave document|document has unsaved changes|unsaved changes?|changes you made may not be saved|changes cannot be saved|can(?:'|’)t save changes|connection issue affecting saving|still saving|pending offline changes|continue trying to save in the background|无法离开文档|未保存|更改可能不会被保存|无法保存|连接问题影响保存|仍在保存|离线更改/i;
   const UNSAVED_UNABLE_RE =
     /unable to leave document|continue trying to save in the background|无法离开文档/i;
+  // Figma lost its connection to the save backend (or has not flushed local
+  // edits yet). This is about saving connectivity, not about the user leaving
+  // edits unconfirmed, but it is handled the same cautious way (skip + re-check).
+  const CONNECTION_SAVING_RE =
+    /connection issue affecting saving|pending offline changes|still saving|连接问题影响保存|离线更改|仍在保存/i;
   const UNSAVED_SAFE_OK_RE = /^(?:ok|okay|got it|知道了|好的|确定)$/i;
   const UNSAVED_DANGER_BUTTON_RE =
     /discard|leave without|don(?:'|’)t save|do not save|without saving|放弃|丢弃|不保存|仍然离开|离开(?:文件|页面)/i;
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Background/hidden pages throttle DOM timers (to about once per second, and
+  // to about once a minute after 5 minutes hidden), which makes polling loops
+  // crawl while the user works in another window. The visibility shim only
+  // changes what Figma's own page code sees, so this isolated world still
+  // knows the tab is hidden: wait on the service worker's timer instead.
+  const sleep = (ms) => {
+    const waitMs = Math.max(0, Number(ms) || 0);
+    if (waitMs === 0) return Promise.resolve();
+    let hidden = false;
+    try {
+      hidden = document.visibilityState === 'hidden';
+    } catch {
+      /* ignore */
+    }
+    const rt = typeof chrome !== 'undefined' && chrome ? chrome.runtime : null;
+    if (!hidden || !rt || typeof rt.sendMessage !== 'function') {
+      return new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      // Backstop in case the service worker is unreachable; the message path
+      // normally wins because hidden-tab timers are slow.
+      setTimeout(done, waitMs + 1000);
+      try {
+        rt.sendMessage({ type: 'libpilot:sleep', ms: waitMs }, () => {
+          try {
+            void rt.lastError; // avoid "Unchecked runtime.lastError" noise
+          } catch {
+            /* ignore */
+          }
+          done();
+        });
+      } catch {
+        /* the backstop timer will resolve */
+      }
+    });
+  };
   const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const lc = (s) => norm(s).toLowerCase();
 
@@ -604,7 +650,11 @@
   }
 
   function unsavedMessage(info) {
-    const text = publicUnsaved(info).text;
+    const p = publicUnsaved(info);
+    const text = p.text;
+    if (p.kind === 'connection_saving') {
+      return text ? `检测到 Figma 保存连接异常：${text}` : '检测到 Figma 保存连接异常。';
+    }
     return text ? `检测到 Figma 未保存提示：${text}` : '检测到 Figma 文件存在未保存的更改。';
   }
 
@@ -648,9 +698,12 @@
         if (!UNSAVED_RE.test(text) && !UNSAVED_RE.test(aria)) continue;
         const isDialog = role === 'dialog' || role === 'alertdialog';
         const matched = (aria && UNSAVED_RE.test(aria) ? aria : text).slice(0, 320);
+        const unable = UNSAVED_UNABLE_RE.test(text) || UNSAVED_UNABLE_RE.test(aria);
+        const connSaving = CONNECTION_SAVING_RE.test(text) || CONNECTION_SAVING_RE.test(aria);
+        const kind = unable ? 'unable_to_leave' : connSaving ? 'connection_saving' : 'unsaved';
         const candidate = {
           found: true,
-          kind: UNSAVED_UNABLE_RE.test(text) || UNSAVED_UNABLE_RE.test(aria) ? 'unable_to_leave' : 'unsaved',
+          kind,
           text: matched,
           tag: el.tagName.toLowerCase(),
           role,
@@ -660,10 +713,12 @@
           best = candidate;
           continue;
         }
-        const bestIsDialog = best.role === 'dialog' || best.role === 'alertdialog';
-        // Prefer an actual dialog over a nested status/toast, then shorter text.
-        if (isDialog !== bestIsDialog) {
-          if (isDialog) best = candidate;
+        const rank = (c) => (c.role === 'dialog' || c.role === 'alertdialog' ? 3 : c.kind === 'connection_saving' ? 2 : 1);
+        // Prefer an actual dialog over a nested status/toast, then a save
+        // connection notice (it explains why the file cannot be saved), then
+        // shorter text.
+        if (rank(candidate) !== rank(best)) {
+          if (rank(candidate) > rank(best)) best = candidate;
           continue;
         }
         if (candidate.text.length < best.text.length) best = candidate;
@@ -861,6 +916,73 @@
   }
 
   /**
+   * Compact read-only snapshot of what is on the page, used to tell "the
+   * editor never finished loading / the connection is unstable" apart from a
+   * real Figma UI change (e.g. the left rail never rendered its Assets entry).
+   */
+  function pageDiagnostics() {
+    const text = norm(document.body?.innerText || '');
+    const head = text.slice(0, 4000);
+    const buttons = all('button, [role="tab"], [role="button"]')
+      .filter(isVisible)
+      .map((el) => norm(el.getAttribute('aria-label') || el.textContent || ''))
+      .filter((t) => t && t.length <= 30);
+    const dialogs = all('[role="dialog"], [role="alertdialog"]')
+      .filter(isVisible)
+      .map((d) => norm(d.innerText || '').slice(0, 140));
+    const notices = all('[role="status"], [role="alert"]')
+      .filter(isVisible)
+      .map((d) => norm(d.innerText || d.getAttribute('aria-label') || ''))
+      .filter((t) => t && t.length > 2)
+      .slice(0, 4);
+    return {
+      hasNav: !!getNavBar(),
+      online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+      visibility: document.visibilityState || '',
+      loading: /\bloading\b|taking longer than expected|\bopening\b|正在加载|请稍候|正在打开|fetching/i.test(head),
+      connectionIssue: /connection issue|trying to reconnect|\breconnect|offline|unable to connect|连接问题|重新连接|网络/i.test(head),
+      buttonCount: buttons.length,
+      buttons: Array.from(new Set(buttons)).slice(0, 24),
+      dialogs: dialogs.slice(0, 3),
+      notices,
+      text: text.slice(0, 240),
+    };
+  }
+
+  /** One-line, log-friendly summary of `pageDiagnostics()`. */
+  function formatDiagnostics(diag) {
+    if (!diag) return '';
+    const parts = [
+      `在线=${diag.online === false ? '否' : '是'}`,
+      `工具栏=${diag.hasNav ? '有' : '无'}`,
+      `加载态=${diag.loading ? '是' : '否'}`,
+      `连接异常=${diag.connectionIssue ? '是' : '否'}`,
+      `可见按钮(${diag.buttonCount ?? (diag.buttons || []).length})`,
+    ];
+    const buttons = (diag.buttons || []).slice(0, 14).join(' / ');
+    if (buttons) parts.push(buttons);
+    if (diag.notices?.length) parts.push(`状态提示=${diag.notices.join(' | ').slice(0, 180)}`);
+    if (diag.dialogs?.length) parts.push(`弹窗=${diag.dialogs.join(' | ').slice(0, 180)}`);
+    if (diag.visibility && diag.visibility !== 'visible') parts.push(`页面可见性=${diag.visibility}`);
+    return parts.join('；');
+  }
+
+  /**
+   * True when the editor chrome is on screen but the page clearly has not
+   * finished loading (or the connection is broken), so a missing Assets /
+   * Libraries entry is NOT evidence of a Figma UI redesign.
+   */
+  function diagnosticsLookUnfinished(diag) {
+    if (!diag) return false;
+    if (diag.online === false) return true;
+    if (diag.connectionIssue) return true;
+    if (!diag.hasNav) return true;
+    if (diag.loading) return true;
+    if (typeof diag.buttonCount === 'number' && diag.buttonCount <= 2) return true;
+    return false;
+  }
+
+  /**
    * Wait until a control that opens "Manage libraries" is available.
    *
    * Fast path: Figma shows a "Review library updates" button (bottom of the
@@ -870,7 +992,8 @@
    * "Libraries" button is used (opening the Assets panel only if it is closed).
    */
   async function waitForLibrariesTrigger(logs, opts) {
-    const deadline = Date.now() + (opts.assetsTimeoutMs ?? DEFAULTS.assetsTimeoutMs);
+    const startedAt = Date.now();
+    const deadline = startedAt + (opts.assetsTimeoutMs ?? DEFAULTS.assetsTimeoutMs);
     let clickedAssets = false;
     let sawAssets = false;
     let firstSeenAssetsAt = 0;
@@ -959,16 +1082,39 @@
         message: '这个文件只有查看权限，无法检查或应用 Library 更新。请向文件所有者申请编辑权限。',
       };
     }
+    const diag = pageDiagnostics();
+    logs.push(`页面诊断：${formatDiagnostics(diag)}`);
+    if (!sawAssets && diagnosticsLookUnfinished(diag)) {
+      // The rail never rendered its Assets / Libraries entry, and the page
+      // itself still looks like it is loading (or its connection dropped).
+      // This is a slow / unstable load, not a Figma UI redesign: report it as
+      // loading_timeout so the dashboard can reload and retry instead of
+      // failing with a misleading "找不到 Assets 面板入口".
+      const waitedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const hiddenNote = diag.visibility && diag.visibility !== 'visible' ? '，Figma 标签页不在前台' : '';
+      return {
+        ok: false,
+        state: 'loading_timeout',
+        noAssets: true,
+        diagnostics: diag,
+        message: `Figma 编辑器界面还没有加载出 Assets / Libraries 入口（已等待 ${waitedSec} 秒${
+          diag.connectionIssue || diag.online === false ? '，页面提示连接异常' : hiddenNote
+        }）。可能是加载较慢或网络异常，不是 Figma 界面改版。`,
+      };
+    }
     if (!sawAssets) {
       return {
         ok: false,
         state: 'ui_changed',
-        message: '找不到 Assets 面板入口。可能是 Figma 界面改版，或当前账号只有查看权限。',
+        noAssets: true,
+        diagnostics: diag,
+        message: '找不到 Assets 面板入口。Figma 界面可能已改版，或当前账号只有查看权限。',
       };
     }
     return {
       ok: false,
       state: 'ui_changed',
+      diagnostics: diag,
       message: 'Assets 面板已展开，但找不到 Libraries 入口。Figma 界面可能已改版。',
     };
   }
@@ -1354,6 +1500,12 @@
       logs.push('检测到 Figma 未保存提示，停止检查该文件。');
       return failUnsaved(startUnsaved);
     }
+    if (document.visibilityState === 'hidden') {
+      // Hidden tab (background tab / minimized or occluded window): the
+      // dashboard's visibility shim keeps Figma rendering, timers may be
+      // throttled so this can be slower than a visible tab.
+      logs.push('Figma 标签页在后台运行（已启用后台渲染兼容，可能比前台稍慢）。');
+    }
 
     // Safety net for Figma's "Opened … in Figma app / Open here instead"
     // interstitial (the dashboard also blocks the desktop bridge per tab).
@@ -1390,11 +1542,10 @@
             unsaved: trigger.unsaved || { found: true },
           });
         }
-        return fail(
-          trigger.state,
-          trigger.message,
-          trigger.state === 'login_required' ? { loginWall: true } : {},
-        );
+        return fail(trigger.state, trigger.message, {
+          ...(trigger.state === 'login_required' ? { loginWall: true } : {}),
+          ...(trigger.noAssets ? { noAssets: true, diagnostics: trigger.diagnostics || null } : {}),
+        });
       }
     }
 
@@ -1985,6 +2136,7 @@
       await sleep(opts.pollMs);
     }
 
+    const timedOutDiag = pageDiagnostics();
     return {
       ok: false,
       ...last,
@@ -1992,6 +2144,8 @@
       sawLogin,
       openHereClicked,
       waitedMs: Date.now() - start,
+      diagnostics: timedOutDiag,
+      diagnosticsText: formatDiagnostics(timedOutDiag),
       message:
         last.state === 'login_required'
           ? '等待登录超时。'
@@ -2147,6 +2301,7 @@
       findLibrariesDialog,
       findOpenHereButton,
       readUnsavedState,
+      pageDiagnostics,
       isAssetsPanelOpen,
       findUpdateButtons,
       resolveSwitchParts,

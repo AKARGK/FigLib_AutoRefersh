@@ -83,9 +83,55 @@ const DESKTOP_BRIDGE_RESOURCE_TYPES = [
   'object',
 ];
 
+// MAIN-world content script (lib/visibility-shim.js) temporarily registered
+// while a run is active: lets Figma keep rendering/working while its tab is
+// hidden (background tab, occluded or minimized window) so LibPilot can run
+// in the background without stealing focus.
+const VISIBILITY_SHIM_ID = 'libpilot-figma-bg-shim';
+const VISIBILITY_SHIM_FILE = 'lib/visibility-shim.js';
+const VISIBILITY_SHIM_MATCHES = ['https://www.figma.com/*', 'https://figma.com/*'];
+
 const LOGIN_PATH_RE = /^https?:\/\/(?:www\.)?figma\.com\/(?:login|signup|logout|auth)(?:\/|\?|$)/i;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Same unthrottled wait as automation.js: when the dashboard itself is hidden
+// (browser minimized, window covered, another tab in front) DOM timers are
+// throttled to ~1/s, so wait on the service worker's timer instead. The
+// Figma work tab keeps making progress in the background meanwhile.
+const sleep = (ms) => {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs === 0) return Promise.resolve();
+  let hidden = false;
+  try {
+    hidden = document.visibilityState === 'hidden';
+  } catch {
+    /* ignore */
+  }
+  const rt = chrome?.runtime;
+  if (!hidden || !rt || typeof rt.sendMessage !== 'function') {
+    return new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    setTimeout(done, waitMs + 1000);
+    try {
+      rt.sendMessage({ type: 'libpilot:sleep', ms: waitMs }, () => {
+        try {
+          void rt.lastError;
+        } catch {
+          /* ignore */
+        }
+        done();
+      });
+    } catch {
+      /* the backstop timer will resolve */
+    }
+  });
+};
 
 function maskEmail(email) {
   const [name, domain] = String(email || '').split('@');
@@ -1048,6 +1094,42 @@ async function createAutomationTab(foreground) {
   return tab.id;
 }
 
+/**
+ * Create the tab for a file run. Foreground mode uses a dedicated work window
+ * (focused once at the start) so the Figma tab stays visible while the user
+ * watches the dashboard in another window. Background mode uses an inactive
+ * tab in the current window and never switches the user's active tab.
+ * In both modes the visibility shim keeps Figma working once the tab is hidden
+ * (user switches windows, minimizes the browser, etc.).
+ */
+async function createWorkTab(run) {
+  if (state.settings.openMode === 'background') {
+    return await createAutomationTab(false);
+  }
+  const wid = run?.workWindowId;
+  if (wid != null) {
+    try {
+      await chrome.windows.get(wid);
+      const tab = await chrome.tabs.create({ windowId: wid, url: 'about:blank', active: true });
+      if (tab?.id != null) return tab.id;
+    } catch {
+      /* work window was closed by the user; create a fresh one below */
+    }
+  }
+  const win = await chrome.windows.create({ url: 'about:blank', focused: true });
+  let tab = win?.tabs?.[0];
+  if (!tab?.id && win?.id != null) {
+    try {
+      tab = (await chrome.tabs.query({ windowId: win.id }))[0];
+    } catch {
+      /* fall through to the error below */
+    }
+  }
+  if (!tab?.id) throw new FatalRunError('无法创建 Figma 工作窗口。');
+  if (run) run.workWindowId = win.id;
+  return tab.id;
+}
+
 /* ────────────────────────────── Desktop-app guard ────────────────────── */
 
 /**
@@ -1064,7 +1146,11 @@ async function installDesktopBridgeGuard(tabIds) {
     const ids = (Array.isArray(tabIds) ? tabIds : [tabIds])
       .map((n) => Number(n))
       .filter((n) => Number.isInteger(n) && n >= 0);
-    if (ids.length === 0) return false;
+    if (ids.length === 0) {
+      // No work tabs left (e.g. every parked tab was released): drop the rule.
+      await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [DNR_RULE_ID] });
+      return true;
+    }
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [DNR_RULE_ID],
       addRules: [
@@ -1093,6 +1179,48 @@ async function clearDesktopBridgeGuard() {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [DNR_RULE_ID] });
   } catch {
     /* ignore */
+  }
+}
+
+/* ────────────────────────────── Background-run shim ──────────────────── */
+
+/**
+ * Register the MAIN-world visibility/rAF shim for Figma pages during a run.
+ * Registered before the work tab navigates to Figma and removed in finishRun
+ * (or on pagehide / next init), so it never leaks into normal browsing.
+ */
+async function installVisibilityShim() {
+  try {
+    if (!chrome.scripting?.registerContentScripts) return false;
+    try {
+      await chrome.scripting.unregisterContentScripts({ ids: [VISIBILITY_SHIM_ID] });
+    } catch {
+      /* not registered */
+    }
+    await chrome.scripting.registerContentScripts([
+      {
+        id: VISIBILITY_SHIM_ID,
+        js: [VISIBILITY_SHIM_FILE],
+        matches: VISIBILITY_SHIM_MATCHES,
+        runAt: 'document_start',
+        world: 'MAIN',
+        allFrames: false,
+        persistAcrossSessions: false,
+      },
+    ]);
+    return true;
+  } catch (err) {
+    console.warn('[LibPilot] installVisibilityShim failed', err);
+    return false;
+  }
+}
+
+async function clearVisibilityShim() {
+  try {
+    if (!chrome.scripting?.unregisterContentScripts) return;
+    await chrome.scripting.unregisterContentScripts({ ids: [VISIBILITY_SHIM_ID] });
+  } catch {
+    /* not registered */
   }
 }
 
@@ -1248,10 +1376,26 @@ async function handleActiveLogin() {
   }
 }
 
-async function bringTabToFront(tabId) {
+/**
+ * Activate a work tab inside its own window. Does NOT focus the window, so a
+ * background run never steals focus from whatever the user is doing.
+ */
+async function activateTab(tabId) {
+  try {
+    await chrome.tabs.update(tabId, { active: true });
+  } catch {
+    /* tab may be gone; the next call will report it */
+  }
+}
+
+/**
+ * Bring a tab to the user's attention: activate it and (only when explicitly
+ * requested, e.g. for manual login) focus its browser window.
+ */
+async function bringTabToFront(tabId, focusWindow = false) {
   try {
     const tab = await chrome.tabs.update(tabId, { active: true });
-    if (tab?.windowId != null) {
+    if (focusWindow && tab?.windowId != null) {
       try {
         await chrome.windows.update(tab.windowId, { focused: true });
       } catch {
@@ -1444,7 +1588,7 @@ async function checkUnsavedQuiet(tabId) {
  * be processed in its own tab.
  */
 async function rotateWorkTab(run) {
-  const tabId = await createAutomationTab(state.settings.openMode !== 'background');
+  const tabId = await createWorkTab(run);
   if (!Array.isArray(run.workTabs)) run.workTabs = [];
   run.workTabs.push(tabId);
   run.tabId = tabId;
@@ -1495,12 +1639,14 @@ async function processFile(run, key, ctx = {}) {
   const retryLabel =
     retryMs >= 60000 ? `${Math.round(retryMs / 60000)} 分钟` : `${Math.max(1, Math.round(retryMs / 1000))} 秒`;
   const fileUrl = buildFileUrl(key, settings.urlMode === 'design' ? 'design' : 'auto');
+  const keepVisible = settings.openMode !== 'background';
   const prepOpts = {
     applyTimeoutMs: Math.max(60000, settings.applyTimeoutSec * 1000),
     // Real Figma can take 10–45 s after the nav bar appears before the
-    // Assets / library-updates entry is rendered, and the Updates list itself
-    // may keep loading ("It's taking longer than expected…") for a while.
-    assetsTimeoutMs: 45000,
+    // Assets / library-updates entry is rendered (longer when the machine or
+    // the network is busy), and the Updates list itself may keep loading
+    // ("It's taking longer than expected…") for a while.
+    assetsTimeoutMs: 60000,
     updatesDetectTimeoutMs: 25000,
     updatesLoadingTimeoutMs: 90000,
   };
@@ -1538,6 +1684,7 @@ async function processFile(run, key, ctx = {}) {
   const parkOrFailUnsaved = (info, opts = {}) => {
     const tabId = run.tabId;
     const cur = state.results.get(key) || {};
+    const isConnSaving = info?.kind === 'connection_saving';
     const shortText = String(info?.text || '')
       .replace(/\s+/g, ' ')
       .trim()
@@ -1550,7 +1697,9 @@ async function processFile(run, key, ctx = {}) {
       const hadApplied = !!(opts.hadApplied ?? deferEntry?.hadApplied);
       const status = run.mode === 'update' && hadApplied ? 'partial' : 'failed';
       settle(status, {
-        message: `复查时仍提示文件未保存${shortText ? `（${shortText}）` : ''}，无法确认 Library 更新是否已保存。请在该 Figma 标签页手动保存（标签页已保持打开）。`,
+        message: isConnSaving
+          ? `复查时 Figma 仍提示保存连接异常${shortText ? `（${shortText}）` : ''}，无法确认 Library 更新是否已保存。请检查网络连接后在该 Figma 标签页手动保存（标签页已保持打开）。`
+          : `复查时仍提示文件未保存${shortText ? `（${shortText}）` : ''}，无法确认 Library 更新是否已保存。请在该 Figma 标签页手动保存（标签页已保持打开）。`,
         pendingCount,
         applyCycles,
         verified: false,
@@ -1571,13 +1720,16 @@ async function processFile(run, key, ctx = {}) {
       dueAt,
       detectedAt: Date.now(),
       fromStatus: opts.fromStatus || cur.status || 'checking',
+      kind: info?.kind || 'unsaved',
       hadApplied: !!opts.hadApplied,
       pendingCount,
       applyCycles,
     });
     const message =
       opts.message ||
-      `Figma 提示文件未保存${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开，约 ${retryLabel}后自动复查`;
+      (isConnSaving
+        ? `Figma 提示保存连接异常${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开（连接恢复后 Figma 会自动继续保存），约 ${retryLabel}后自动复查`
+        : `Figma 提示文件未保存${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开，约 ${retryLabel}后自动复查`);
     settle('deferred', {
       message,
       pendingCount,
@@ -1593,6 +1745,57 @@ async function processFile(run, key, ctx = {}) {
     if (!run.cancelRequested) return false;
     settle('skipped', { message: '已停止，当前文件未完成' });
     return true;
+  };
+
+  const unsavedLog = (where, info) => {
+    addLog(
+      info?.kind === 'connection_saving'
+        ? `  ⏸ ${where} Figma 提示保存连接异常：不点击「丢弃/放弃更改」，先跳过该文件并保持标签页打开。`
+        : `  ⏸ ${where} Figma 提示文件未保存：不点击「丢弃/放弃更改」，先跳过该文件。`,
+    );
+  };
+
+  /* ---- 1. Wait for the editor (auto-login, login walls, wrong landing pages) ---- */
+  const waitEditor = async (extra = {}) => {
+    try {
+      return await callAutomation(run.tabId, 'waitForEditor', {
+        timeoutMs: 24000,
+        pollMs: 150,
+        fileKey: key,
+        returnIfOffFileAfterMs: 5000,
+        earlyReturnOnLoginMs: 1200,
+        ...extra,
+      });
+    } catch (err) {
+      if (err instanceof FatalRunError) throw err;
+      if (cancelledEarly()) return { ok: false, state: 'cancelled', message: '已停止' };
+      // The page navigated right in the middle of the call (e.g. a login
+      // redirect): give it a beat, re-inject and let the loop retry.
+      await sleep(250);
+      if (!(await tabExists(run.tabId))) throw new FatalRunError('Figma 标签页被关闭，运行中断。');
+      try {
+        await injectAutomation(run.tabId);
+      } catch (e) {
+        if (e instanceof FatalRunError) throw e;
+      }
+      return {
+        ok: false,
+        state: 'loading',
+        transient: true,
+        message: humanizeAutomationError(err),
+      };
+    }
+  };
+
+  const reopenFile = async (reason = '') => {
+    if (reason) addLog(reason);
+    updateRowByKey(key, { status: 'opening', subProgress: 0, message: '' });
+    await sleep(120);
+    if (keepVisible) await activateTab(run.tabId);
+    await navigateTab(run.tabId, fileUrl, 45000);
+    if (cancelledEarly()) return false;
+    await injectAutomation(run.tabId);
+    return !cancelledEarly();
   };
 
   try {
@@ -1614,6 +1817,9 @@ async function processFile(run, key, ctx = {}) {
       run.tabId = deferEntry.tabId;
       resumeTabActive = true;
       run.lockedTabs?.delete(deferEntry.tabId);
+      // A parked tab sits behind the newer work tab in the work window; make
+      // it the active tab again so Figma renders its UI while we re-check it.
+      if (keepVisible) await activateTab(run.tabId);
     }
 
     updateRowByKey(key, {
@@ -1679,54 +1885,13 @@ async function processFile(run, key, ctx = {}) {
         return;
       }
     } else {
+    if (keepVisible) await activateTab(run.tabId);
     await navigateTab(run.tabId, fileUrl, 45000);
     if (cancelledEarly()) return;
     updateRowByKey(key, { subProgress: 0.6 });
     await injectAutomation(run.tabId);
     if (cancelledEarly()) return;
     updateRowByKey(key, { subProgress: 0.9 });
-
-    /* ---- 1. Wait for the editor (auto-login, login walls, wrong landing pages) ---- */
-    const waitEditor = async (extra = {}) => {
-      try {
-        return await callAutomation(run.tabId, 'waitForEditor', {
-          timeoutMs: 24000,
-          pollMs: 150,
-          fileKey: key,
-          returnIfOffFileAfterMs: 5000,
-          earlyReturnOnLoginMs: 1200,
-          ...extra,
-        });
-      } catch (err) {
-        if (err instanceof FatalRunError) throw err;
-        if (cancelledEarly()) return { ok: false, state: 'cancelled', message: '已停止' };
-        // The page navigated right in the middle of the call (e.g. a login
-        // redirect): give it a beat, re-inject and let the loop retry.
-        await sleep(250);
-        if (!(await tabExists(run.tabId))) throw new FatalRunError('Figma 标签页被关闭，运行中断。');
-        try {
-          await injectAutomation(run.tabId);
-        } catch (e) {
-          if (e instanceof FatalRunError) throw e;
-        }
-        return {
-          ok: false,
-          state: 'loading',
-          transient: true,
-          message: humanizeAutomationError(err),
-        };
-      }
-    };
-
-    const reopenFile = async (reason = '') => {
-      if (reason) addLog(reason);
-      updateRowByKey(key, { status: 'opening', subProgress: 0, message: '' });
-      await sleep(120);
-      await navigateTab(run.tabId, fileUrl, 45000);
-      if (cancelledEarly()) return false;
-      await injectAutomation(run.tabId);
-      return !cancelledEarly();
-    };
 
     for (let round = 0; round < 6; round++) {
       w = await waitEditor();
@@ -1749,7 +1914,7 @@ async function processFile(run, key, ctx = {}) {
           autoLoginTried = true;
           updateRowByKey(key, { status: 'waiting_login', message: '正在自动登录 Figma…' });
           addLog('  ⚠ 检测到 Figma 登录页：正在用保存的账号自动登录…');
-          await bringTabToFront(run.tabId);
+          await bringTabToFront(run.tabId, true);
           setLoginNotice(
             true,
             '正在自动登录 Figma 网页…如果出现验证码或两步验证，请在 Figma 标签页手动完成，LibPilot 会自动继续。',
@@ -1796,7 +1961,7 @@ async function processFile(run, key, ctx = {}) {
         }
         updateRowByKey(key, { status: 'waiting_login', message: '需要登录 Figma' });
         addLog('  ⚠ 检测到 Figma 登录页：已切换到该标签页，请完成登录。');
-        await bringTabToFront(run.tabId);
+        await bringTabToFront(run.tabId, true);
         setLoginNotice(
           true,
           `请在弹出的 Figma 标签页完成登录或授权，登录后 LibPilot 会自动继续（最多等待 ${Math.round(settings.loginTimeoutSec)} 秒）。`,
@@ -1849,7 +2014,10 @@ async function processFile(run, key, ctx = {}) {
         default:
           msg = w?.message || (w?.timedOut ? '等待 Figma 编辑器加载超时。' : '无法打开 Figma 编辑器。');
       }
-      settle('failed', { message: msg, logs: [] });
+      settle('failed', {
+        message: msg,
+        logs: w?.diagnosticsText ? [`页面诊断：${w.diagnosticsText}`] : [],
+      });
       return;
     }
     if (cancelledEarly()) return;
@@ -1858,7 +2026,9 @@ async function processFile(run, key, ctx = {}) {
     /* ---- 2. Open Assets → Libraries → Updates (dry run stops here) ---- */
     updateRowByKey(key, { status: 'checking', subProgress: 0, message: '' });
     let prep = null;
+    let prepareReloads = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (keepVisible) await activateTab(run.tabId);
       try {
         prep = await callAutomation(run.tabId, 'prepare', prepOpts);
       } catch (err) {
@@ -1871,9 +2041,51 @@ async function processFile(run, key, ctx = {}) {
       }
       if (cancelledEarly()) return;
       if (prep && !prep.ok && prep.state === 'loading_timeout') {
-        // Figma is still loading the Updates list. Keep the file open and try
-        // again rather than failing with a bogus "UI changed" error.
-        addLog(`  ⏳ ${prep.message || 'Figma 更新列表仍在加载'} 继续等待加载…`);
+        const noAssets = !!prep.noAssets;
+        // Figma is still loading (the Updates list, or the editor UI itself).
+        // Keep the file open and try again rather than failing with a bogus
+        // "UI changed" error.
+        addLog(`  ⏳ ${prep.message || 'Figma 更新列表仍在加载'}${noAssets ? '' : ' 继续等待加载…'}`);
+        if (prep.logs?.length) addLogs(prep.logs.slice(-4));
+        if (noAssets) {
+          if (!isResume && prepareReloads < 1 && attempt < 2) {
+            // Editor chrome is up but the rail never rendered an Assets /
+            // Libraries entry: usually a slow or half-broken page load. Reload
+            // the file once instead of reporting a Figma UI redesign.
+            prepareReloads++;
+            updateRowByKey(key, {
+              status: 'opening',
+              subProgress: 0,
+              message: '编辑器界面尚未加载完成，正在重新加载该文件…',
+            });
+            addLog('  ↻ 编辑器界面没有加载出 Assets / Libraries 入口，重新加载该文件后再试…');
+            if (!(await reopenFile())) return;
+            const wReload = await waitEditor();
+            if (cancelledEarly()) return;
+            if (wReload?.state === 'unsaved') {
+              parkOrFailUnsaved(wReload.unsaved, { fromStatus: 'opening' });
+              return;
+            }
+            if (!wReload?.ok || wReload.state !== 'editor_ready') {
+              prep = {
+                ok: false,
+                state: 'loading_timeout',
+                noAssets: true,
+                message: wReload?.message || '重新加载后仍无法打开 Figma 编辑器。',
+                logs: [
+                  ...(prep.logs || []),
+                  ...(wReload?.diagnosticsText ? [`页面诊断：${wReload.diagnosticsText}`] : []),
+                ],
+              };
+              break;
+            }
+            updateRowByKey(key, { status: 'checking', subProgress: 0, message: '' });
+            continue;
+          }
+          // Already reloaded once (or re-checking a parked unsaved tab, where
+          // reloading could lose edits): stop and report honestly.
+          break;
+        }
         updateRowByKey(key, {
           status: 'checking',
           message: 'Figma 仍在加载 Library 更新列表，继续等待…',
@@ -1894,7 +2106,7 @@ async function processFile(run, key, ctx = {}) {
       autoLoginTried = true;
       updateRowByKey(key, { status: 'waiting_login', message: '正在自动登录 Figma…' });
       addLog('  ⚠ 登录状态已失效：正在用保存的账号自动登录…');
-      await bringTabToFront(run.tabId);
+      await bringTabToFront(run.tabId, true);
       setLoginNotice(
         true,
         '正在自动登录 Figma 网页…如果出现验证码或两步验证，请在 Figma 标签页手动完成，LibPilot 会自动继续。',
@@ -1938,11 +2150,11 @@ async function processFile(run, key, ctx = {}) {
     }
     if (!prep.ok && prep.state === 'unsaved') {
       if (prep.logs?.length) addLogs(prep.logs.slice(-5));
-      addLog('  ⏸ Figma 提示文件有未保存的更改：不点击「丢弃/放弃更改」，先跳过该文件。');
       const u =
         prep.unsaved && prep.unsaved.found
           ? prep.unsaved
           : { found: true, kind: 'unsaved', text: String(prep.message || '') };
+      unsavedLog('检查时', u);
       parkOrFailUnsaved(u, {
         fromStatus: 'checking',
         pendingCount: isResume ? deferEntry?.pendingCount ?? null : null,
@@ -2000,6 +2212,7 @@ async function processFile(run, key, ctx = {}) {
     }
 
     /* ---- 3. Apply ---- */
+    if (keepVisible) await activateTab(run.tabId);
     updateRowByKey(key, {
       status: 'applying',
       pendingCount,
@@ -2050,7 +2263,7 @@ async function processFile(run, key, ctx = {}) {
 
     if (!ap || !ap.ok) {
       if (ap && ap.state === 'unsaved') {
-        addLog('  ⏸ 更新过程中 Figma 提示文件未保存：不点击「丢弃/放弃更改」，先跳过该文件。');
+        unsavedLog('更新过程中', ap.unsaved);
         parkOrFailUnsaved(ap.unsaved, {
           fromStatus: 'applying',
           hadApplied: applyCycles > 0 || (Number(ap.clicked) || 0) > 0,
@@ -2093,6 +2306,7 @@ async function processFile(run, key, ctx = {}) {
       message: '重新打开 Libraries 面板确认更新结果…',
     });
     addLog('  ↻ 二次确认：重新打开 Libraries → Updates…');
+    if (keepVisible) await activateTab(run.tabId);
     let verify = await verifyNoPending(run.tabId, prepOpts);
     const commitWaitMs = Math.max(120000, Math.min(settings.applyTimeoutSec * 1000, 300000));
     let commitDeadline = Date.now() + commitWaitMs;
@@ -2111,7 +2325,7 @@ async function processFile(run, key, ctx = {}) {
     while (!run.cancelRequested) {
       if (verify && !verify.ok && verify.state === 'unsaved') {
         if (verify.logs?.length) addLogs(verify.logs);
-        addLog('  ⏸ 二次确认时 Figma 提示文件未保存：不点击「丢弃/放弃更改」，先跳过该文件。');
+        unsavedLog('二次确认时', verify.unsaved);
         parkOrFailUnsaved(verify.unsaved, {
           fromStatus: 'verifying',
           hadApplied: true,
@@ -2135,6 +2349,7 @@ async function processFile(run, key, ctx = {}) {
           });
           await sleep(3000);
           if (run.cancelRequested) break;
+          if (keepVisible) await activateTab(run.tabId);
           verify = await verifyNoPending(run.tabId, prepOpts);
           continue;
         }
@@ -2162,6 +2377,7 @@ async function processFile(run, key, ctx = {}) {
         }
         retryClicks++;
         addLog(`  ⚠ 剩余 ${nowPending} 项连续复核不再减少，再点一次 Update all…`);
+        if (keepVisible) await activateTab(run.tabId);
         updateRowByKey(key, {
           status: 'applying',
           subProgress: 0,
@@ -2172,7 +2388,7 @@ async function processFile(run, key, ctx = {}) {
         if (ap2?.logs?.length) addLogs(ap2.logs);
         if (ap2 && !ap2.ok && ap2.state === 'unsaved') {
           applyCycles += Number(ap2.clicked) || 0;
-          addLog('  ⏸ 补点更新时 Figma 提示文件未保存：先跳过该文件。');
+          unsavedLog('补点更新时', ap2.unsaved);
           parkOrFailUnsaved(ap2.unsaved, {
             fromStatus: 'verifying',
             hadApplied: true,
@@ -2201,6 +2417,7 @@ async function processFile(run, key, ctx = {}) {
       });
       await sleep(3000);
       if (run.cancelRequested) break;
+      if (keepVisible) await activateTab(run.tabId);
       verify = await verifyNoPending(run.tabId, prepOpts);
     }
 
@@ -2313,6 +2530,85 @@ async function processFile(run, key, ctx = {}) {
 /* ────────────────────────────── Run lifecycle ────────────────────────── */
 
 /**
+ * Re-check one parked file in its original tab (kept open so Figma can keep
+ * auto-saving). Once the re-check settles and the tab no longer holds unsaved
+ * changes, release that tab right away to free memory for the rest of the run.
+ */
+async function recheckDeferredEntry(run, entry) {
+  const name = fileByKey.get(entry.key)?.name || entry.key;
+  addLog(`↻ 复查 ${name}：检查未保存提示是否已消失、Library 更新是否已保存…`);
+  run.currentKey = entry.key;
+  run.lastKey = entry.key;
+  highlightCurrentRow(entry.key);
+  updateRunUI();
+  if (state.settings.openMode !== 'background' && entry.tabId != null) {
+    await activateTab(entry.tabId);
+  }
+  try {
+    await processFile(run, entry.key, { resume: true, entry });
+  } catch (err) {
+    if (err instanceof FatalRunError) {
+      run.abortedReason = err.message;
+      addLog(`✗ ${err.message}`);
+    } else {
+      const res = state.results.get(entry.key);
+      if (res && !isTerminal(res.status)) {
+        updateRowByKey(entry.key, { status: 'failed', message: `复查时意外错误：${err?.message || err}` });
+        addLog(`✗ ${res.name} — 复查时意外错误：${err?.message || err}`);
+      }
+    }
+  }
+  run.currentKey = null;
+  highlightCurrentRow(null);
+  updateRunUI();
+
+  const tabId = entry.tabId;
+  if (tabId != null && !run.keepTabs?.has(tabId)) {
+    // Re-check passed (or the tab was already closed by the user): this parked
+    // tab is no longer needed.
+    run.lockedTabs?.delete(tabId);
+    if (Array.isArray(run.workTabs)) run.workTabs = run.workTabs.filter((id) => id !== tabId);
+    if (run.tabId === tabId) run.tabId = null;
+    if (run.closeTab) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch {
+        /* already closed */
+      }
+    }
+    await installDesktopBridgeGuard(run.workTabs || []);
+  }
+}
+
+/**
+ * While the normal queue is still running, re-check parked files whose grace
+ * period is already over — but only after at least two later files have been
+ * processed, so a short batch still parks every file before re-checking.
+ * Without this, parked Figma tabs would pile up for the whole batch and their
+ * ~30 s re-check would be delayed by tens of minutes.
+ */
+async function runDueDeferred(run) {
+  if (!Array.isArray(run.deferred) || run.deferred.length === 0 || run.abortedReason) return;
+  for (;;) {
+    if (run.cancelRequested || run.abortedReason) return;
+    const now = Date.now();
+    const cursor = Number.isFinite(run.cursor) ? run.cursor : -1;
+    const due = run.deferred
+      .filter((e) => e.dueAt <= now && run.keys.indexOf(e.key) <= cursor - 2)
+      .sort((a, b) => a.dueAt - b.dueAt);
+    if (due.length === 0) return;
+    const entry = due[0];
+    run.deferred = run.deferred.filter((e) => e !== entry);
+    const prevPhase = run.phase;
+    run.phase = 'recheck';
+    updateRunUI();
+    await recheckDeferredEntry(run, entry);
+    run.phase = prevPhase === 'recheck' ? 'recheck' : 'normal';
+    updateRunUI();
+  }
+}
+
+/**
  * Come back to files that were parked because Figma showed an unsaved notice.
  * Waits until each file's due time, then re-checks / finishes it in its
  * original tab (kept open so Figma can keep auto-saving).
@@ -2320,7 +2616,7 @@ async function processFile(run, key, ctx = {}) {
 async function processDeferred(run) {
   if (!Array.isArray(run.deferred) || run.deferred.length === 0) return;
   run.phase = 'recheck';
-  addLog(`⏳ ${run.deferred.length} 个文件因未保存提示已跳过；其余文件处理完后将自动复查：`);
+  addLog(`⏳ ${run.deferred.length} 个文件因保存提示已跳过；其余文件处理完后将自动复查：`);
   for (const e of run.deferred) {
     const dueLabel = new Date(e.dueAt).toLocaleTimeString('zh-CN', { hour12: false });
     addLog(`    · ${fileByKey.get(e.key)?.name || e.key}（约 ${dueLabel} 复查）`);
@@ -2330,6 +2626,7 @@ async function processDeferred(run) {
     const entry = run.deferred[0];
     const name = fileByKey.get(entry.key)?.name || entry.key;
     const dueLabel = new Date(entry.dueAt).toLocaleTimeString('zh-CN', { hour12: false });
+    const word = entry.kind === 'connection_saving' ? '保存连接异常' : '未保存';
     run.currentKey = entry.key;
     run.lastKey = entry.key;
     highlightCurrentRow(entry.key);
@@ -2338,7 +2635,7 @@ async function processDeferred(run) {
       addLog(`⏳ 等待自动复查 ${name}（约 ${dueLabel}，还有 ${formatDuration(waitMs)}）…`);
       updateRowByKey(entry.key, {
         status: 'deferred',
-        message: `未保存，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(waitMs)}）`,
+        message: `${word}，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(waitMs)}）`,
       });
       let lastTick = Date.now();
       while (!run.cancelRequested && Date.now() < entry.dueAt) {
@@ -2348,7 +2645,7 @@ async function processDeferred(run) {
           const cur = state.results.get(entry.key);
           if (cur?.status === 'deferred') {
             updateRowByKey(entry.key, {
-              message: `未保存，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(Math.max(0, entry.dueAt - Date.now()))}）`,
+              message: `${word}，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(Math.max(0, entry.dueAt - Date.now()))}）`,
             });
           }
         }
@@ -2356,28 +2653,8 @@ async function processDeferred(run) {
       if (run.cancelRequested) break;
     }
     run.deferred = run.deferred.filter((e) => e !== entry);
-    addLog(`↻ 复查 ${name}：检查未保存提示是否已消失、Library 更新是否已保存…`);
-    run.currentKey = entry.key;
-    highlightCurrentRow(entry.key);
-    updateRunUI();
-    try {
-      await processFile(run, entry.key, { resume: true, entry });
-    } catch (err) {
-      if (err instanceof FatalRunError) {
-        run.abortedReason = err.message;
-        addLog(`✗ ${err.message}`);
-        break;
-      }
-      const res = state.results.get(entry.key);
-      if (res && !isTerminal(res.status)) {
-        updateRowByKey(entry.key, { status: 'failed', message: `复查时意外错误：${err?.message || err}` });
-        addLog(`✗ ${res.name} — 复查时意外错误：${err?.message || err}`);
-      }
-    }
-    run.currentKey = null;
-    highlightCurrentRow(null);
-    updateRunUI();
-    if (run.cancelRequested) break;
+    await recheckDeferredEntry(run, entry);
+    if (run.abortedReason) break;
   }
 }
 
@@ -2463,7 +2740,8 @@ async function finishRun(run) {
   let keptTabs = 0;
   for (const tabId of workTabs) {
     if (run.keepTabs?.has(tabId)) {
-      keptTabs++;
+      // A kept tab the user already closed is not a tab we kept open.
+      if (await tabExists(tabId)) keptTabs++;
       continue; // unsaved file: keep the tab open so Figma can finish saving / the user can save
     }
     if (run.closeTab) {
@@ -2478,6 +2756,7 @@ async function finishRun(run) {
     addLog(`ℹ ${keptTabs} 个未保存文件的 Figma 标签页已保留，请在浏览器中手动保存后再关闭。`);
   }
   await clearDesktopBridgeGuard();
+  await clearVisibilityShim();
 
   const results = run.keys.map((k) => state.results.get(k)).filter(Boolean);
   const counts = summarizeResults(results);
@@ -2548,12 +2827,14 @@ async function startRun(keysOverride = null, options = {}) {
     currentKey: null,
     lastKey: null,
     tabId: null,
+    workWindowId: null,
     workTabs: [],
     lockedTabs: new Set(),
     keepTabs: new Set(),
     deferred: [],
     unsavedRetryMs,
     phase: 'normal',
+    cursor: -1,
     closeTab: state.settings.closeTab !== false,
     logs: [],
     abortedReason: '',
@@ -2604,16 +2885,26 @@ async function startRun(keysOverride = null, options = {}) {
   startElapsedTicker();
 
   try {
-    run.tabId = await createAutomationTab(state.settings.openMode !== 'background');
+    // Let Figma keep working in hidden tabs (background tab, occluded or
+    // minimized window) so the user can switch windows / minimize the browser
+    // while the run continues in the background.
+    const shimOn = await installVisibilityShim();
+    if (!shimOn) {
+      addLog('⚠ 无法启用后台渲染兼容：请保持 Figma 工作标签页所在窗口可见，否则可能加载很慢或超时。');
+    }
+    run.tabId = await createWorkTab(run);
     run.workTabs.push(run.tabId);
     await installDesktopBridgeGuard(run.workTabs);
     addLog(
-      `已准备工作标签页（${state.settings.openMode === 'background' ? '后台标签页' : '前台标签页'}）`,
+      state.settings.openMode === 'background'
+        ? '已准备后台标签页（不会切到前台；你可以继续操作或最小化浏览器，LibPilot 会在后台继续）'
+        : '已准备独立工作窗口（开始时切到前台；之后可随时切到其它窗口或最小化浏览器，LibPilot 会在后台继续）',
     );
 
     for (let i = 0; i < run.keys.length; i++) {
       if (run.cancelRequested) break;
       const key = run.keys[i];
+      run.cursor = i;
       run.currentKey = key;
       run.lastKey = key;
       highlightCurrentRow(key);
@@ -2637,6 +2928,10 @@ async function startRun(keysOverride = null, options = {}) {
       highlightCurrentRow(null);
       updateRunUI();
       if (run.cancelRequested) break;
+      // Re-check parked (unsaved) files that are due while the queue is still
+      // running, so Figma tabs are not kept open for the whole batch.
+      await runDueDeferred(run);
+      if (run.cancelRequested || run.abortedReason) break;
       if (i < run.keys.length - 1) {
         // If this file was parked on an unsaved notice, its tab stays open so
         // Figma can keep auto-saving; give the next file its own fresh tab.
@@ -2931,6 +3226,7 @@ function bindEvents() {
       }
     }
     clearDesktopBridgeGuard();
+    clearVisibilityShim();
   });
 }
 
@@ -2951,8 +3247,9 @@ async function init() {
   fillFormFromSettings();
   updateTokenUI();
   updateAccountUI();
-  // Drop any leftover desktop-bridge guard from an earlier interrupted session.
+  // Drop any leftover desktop-bridge guard / shim from an earlier interrupted session.
   clearDesktopBridgeGuard();
+  clearVisibilityShim();
 
   const lastScan = stored[KEYS.lastScan];
   if (lastScan && Array.isArray(lastScan.files) && lastScan.files.length > 0) {
