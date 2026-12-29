@@ -59,7 +59,10 @@ const BETWEEN_FILES_MS = 100;
 // When Figma says a document has unsaved changes, LibPilot skips that file,
 // keeps its tab open so Figma can keep auto-saving, finishes the other files
 // and then comes back to re-check the deferred one after about 30 seconds.
+// If Figma still shows the notice, keep the tab parked and re-check again
+// (up to UNSAVED_MAX_RECHECKS times in total) before reporting honestly.
 const UNSAVED_RETRY_MS = 30000;
+const UNSAVED_MAX_RECHECKS = 3;
 
 // declarativeNetRequest session rule that blocks Figma's local desktop bridge
 // (http://127.0.0.1:44950/figma/desktop/*) for the automated tab only, so the
@@ -1636,6 +1639,10 @@ async function processFile(run, key, ctx = {}) {
   const retryMs = Number.isFinite(Number(run.unsavedRetryMs))
     ? Math.max(0, Number(run.unsavedRetryMs))
     : UNSAVED_RETRY_MS;
+  const maxRechecks =
+    Number.isFinite(Number(run.unsavedMaxRechecks)) && Number(run.unsavedMaxRechecks) >= 1
+      ? Math.floor(Number(run.unsavedMaxRechecks))
+      : UNSAVED_MAX_RECHECKS;
   const retryLabel =
     retryMs >= 60000 ? `${Math.round(retryMs / 60000)} 分钟` : `${Math.max(1, Math.round(retryMs / 1000))} 秒`;
   const fileUrl = buildFileUrl(key, settings.urlMode === 'design' ? 'design' : 'auto');
@@ -1678,8 +1685,10 @@ async function processFile(run, key, ctx = {}) {
    * Figma showed an unsaved-changes notice. Never click Discard / Leave:
    *  - first pass: park the file (`deferred`), keep its tab open so Figma can
    *    keep auto-saving, and let the run continue with the next file;
-   *  - re-check pass: the notice is still there -> report honestly and keep
-   *    the tab open for the user to save manually.
+   *  - re-check pass: if the notice is still there, keep the file parked and
+   *    try again after another grace period, up to UNSAVED_MAX_RECHECKS times;
+   *  - after the last failed re-check: report honestly and keep the tab open
+   *    for the user to save manually.
    */
   const parkOrFailUnsaved = (info, opts = {}) => {
     const tabId = run.tabId;
@@ -1689,17 +1698,57 @@ async function processFile(run, key, ctx = {}) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 90);
-    const pendingCount = opts.pendingCount ?? cur.pendingCount ?? deferEntry?.pendingCount ?? null;
-    const applyCycles = opts.applyCycles ?? cur.applyCycles ?? deferEntry?.applyCycles ?? 0;
+    const pendingCount =
+      opts.pendingCount ?? (isResume ? deferEntry?.pendingCount : undefined) ?? cur.pendingCount ?? null;
+    const applyCycles =
+      opts.applyCycles ?? (isResume ? deferEntry?.applyCycles : undefined) ?? cur.applyCycles ?? 0;
     deferredHere = true;
     if (isResume) {
-      if (tabId != null) run.keepTabs?.add(tabId);
+      const attempt = Math.max(1, Math.floor(Number(deferEntry?.attempt) || 1));
       const hadApplied = !!(opts.hadApplied ?? deferEntry?.hadApplied);
+      if (attempt < maxRechecks && !run.cancelRequested) {
+        // Still unsaved after this re-check: keep the tab parked and open, and
+        // try again after another grace period instead of giving up after one.
+        const nextAttempt = attempt + 1;
+        const dueAt = Date.now() + retryMs;
+        if (tabId != null) {
+          run.lockedTabs?.add(tabId);
+          run.keepTabs?.add(tabId);
+        }
+        if (!Array.isArray(run.deferred)) run.deferred = [];
+        run.deferred = run.deferred.filter((e) => e.key !== key);
+        run.deferred.push({
+          key,
+          tabId,
+          dueAt,
+          detectedAt: deferEntry?.detectedAt || Date.now(),
+          fromStatus: deferEntry?.fromStatus || 'checking',
+          kind: info?.kind || 'unsaved',
+          hadApplied,
+          pendingCount,
+          applyCycles,
+          attempt: nextAttempt,
+        });
+        const word = isConnSaving ? '保存连接异常' : '文件未保存';
+        addLog(
+          `  ↻ 第 ${attempt}/${maxRechecks} 次复查仍提示${word}${shortText ? `（${shortText}）` : ''}，保留标签页，约 ${retryLabel}后进行第 ${nextAttempt}/${maxRechecks} 次复查…`,
+        );
+        settle('deferred', {
+          message: `${word}（第 ${attempt}/${maxRechecks} 次复查仍未消失），已保留标签页，约 ${retryLabel}后进行第 ${nextAttempt}/${maxRechecks} 次复查`,
+          pendingCount,
+          applyCycles,
+          verified: null,
+          hadApplied,
+          logs: opts.logs,
+        });
+        return 'deferred';
+      }
+      if (tabId != null) run.keepTabs?.add(tabId);
       const status = run.mode === 'update' && hadApplied ? 'partial' : 'failed';
       settle(status, {
         message: isConnSaving
-          ? `复查时 Figma 仍提示保存连接异常${shortText ? `（${shortText}）` : ''}，无法确认 Library 更新是否已保存。请检查网络连接后在该 Figma 标签页手动保存（标签页已保持打开）。`
-          : `复查时仍提示文件未保存${shortText ? `（${shortText}）` : ''}，无法确认 Library 更新是否已保存。请在该 Figma 标签页手动保存（标签页已保持打开）。`,
+          ? `复查时 Figma 仍提示保存连接异常${shortText ? `（${shortText}）` : ''}（已复查 ${attempt} 次），无法确认 Library 更新是否已保存。请检查网络连接后在该 Figma 标签页手动保存（标签页已保持打开）。`
+          : `复查时仍提示文件未保存${shortText ? `（${shortText}）` : ''}（已复查 ${attempt} 次），无法确认 Library 更新是否已保存。请在该 Figma 标签页手动保存（标签页已保持打开）。`,
         pendingCount,
         applyCycles,
         verified: false,
@@ -1724,12 +1773,13 @@ async function processFile(run, key, ctx = {}) {
       hadApplied: !!opts.hadApplied,
       pendingCount,
       applyCycles,
+      attempt: 1,
     });
     const message =
       opts.message ||
       (isConnSaving
-        ? `Figma 提示保存连接异常${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开（连接恢复后 Figma 会自动继续保存），约 ${retryLabel}后自动复查`
-        : `Figma 提示文件未保存${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开，约 ${retryLabel}后自动复查`);
+        ? `Figma 提示保存连接异常${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开（连接恢复后 Figma 会自动继续保存），约 ${retryLabel}后自动复查（最多 ${maxRechecks} 次）`
+        : `Figma 提示文件未保存${shortText ? `（${shortText}）` : ''}，已先跳过该文件并保持标签页打开，约 ${retryLabel}后自动复查（最多 ${maxRechecks} 次）`);
     settle('deferred', {
       message,
       pendingCount,
@@ -1832,7 +1882,13 @@ async function processFile(run, key, ctx = {}) {
       subProgress: 0,
       logs: [],
     });
-    addLog(`→ ${file.name}${isResume ? `（约 ${retryLabel}后复查）` : ''}`);
+    addLog(
+      `→ ${file.name}${
+        isResume
+          ? `（第 ${Math.max(1, Math.floor(Number(deferEntry?.attempt) || 1))}/${maxRechecks} 次复查，约 ${retryLabel}后）`
+          : ''
+      }`,
+    );
     let w = null;
     let autoLoginTried = false;
 
@@ -2536,7 +2592,14 @@ async function processFile(run, key, ctx = {}) {
  */
 async function recheckDeferredEntry(run, entry) {
   const name = fileByKey.get(entry.key)?.name || entry.key;
-  addLog(`↻ 复查 ${name}：检查未保存提示是否已消失、Library 更新是否已保存…`);
+  const maxRechecks =
+    Number.isFinite(Number(run.unsavedMaxRechecks)) && Number(run.unsavedMaxRechecks) >= 1
+      ? Math.floor(Number(run.unsavedMaxRechecks))
+      : UNSAVED_MAX_RECHECKS;
+  const attempt = Math.max(1, Math.floor(Number(entry.attempt) || 1));
+  addLog(
+    `↻ 第 ${attempt}/${maxRechecks} 次复查 ${name}：检查未保存提示是否已消失、Library 更新是否已保存…`,
+  );
   run.currentKey = entry.key;
   run.lastKey = entry.key;
   highlightCurrentRow(entry.key);
@@ -2615,27 +2678,40 @@ async function runDueDeferred(run) {
  */
 async function processDeferred(run) {
   if (!Array.isArray(run.deferred) || run.deferred.length === 0) return;
+  const maxRechecks =
+    Number.isFinite(Number(run.unsavedMaxRechecks)) && Number(run.unsavedMaxRechecks) >= 1
+      ? Math.floor(Number(run.unsavedMaxRechecks))
+      : UNSAVED_MAX_RECHECKS;
   run.phase = 'recheck';
-  addLog(`⏳ ${run.deferred.length} 个文件因保存提示已跳过；其余文件处理完后将自动复查：`);
+  addLog(
+    `⏳ ${run.deferred.length} 个文件因保存提示已跳过；其余文件处理完后将自动复查（提示仍在时最多复查 ${maxRechecks} 次）：`,
+  );
   for (const e of run.deferred) {
     const dueLabel = new Date(e.dueAt).toLocaleTimeString('zh-CN', { hour12: false });
-    addLog(`    · ${fileByKey.get(e.key)?.name || e.key}（约 ${dueLabel} 复查）`);
+    const eAttempt = Math.max(1, Math.floor(Number(e.attempt) || 1));
+    addLog(
+      `    · ${fileByKey.get(e.key)?.name || e.key}（第 ${eAttempt}/${maxRechecks} 次复查约 ${dueLabel}）`,
+    );
   }
   while (run.deferred.length > 0 && !run.cancelRequested) {
     run.deferred.sort((a, b) => a.dueAt - b.dueAt);
     const entry = run.deferred[0];
     const name = fileByKey.get(entry.key)?.name || entry.key;
     const dueLabel = new Date(entry.dueAt).toLocaleTimeString('zh-CN', { hour12: false });
+    const attempt = Math.max(1, Math.floor(Number(entry.attempt) || 1));
+    const roundLabel = `第 ${attempt}/${maxRechecks} 次复查`;
     const word = entry.kind === 'connection_saving' ? '保存连接异常' : '未保存';
     run.currentKey = entry.key;
     run.lastKey = entry.key;
     highlightCurrentRow(entry.key);
     const waitMs = entry.dueAt - Date.now();
     if (waitMs > 0) {
-      addLog(`⏳ 等待自动复查 ${name}（约 ${dueLabel}，还有 ${formatDuration(waitMs)}）…`);
+      addLog(
+        `⏳ 等待自动复查 ${name}（${roundLabel}，约 ${dueLabel}，还有 ${formatDuration(waitMs)}）…`,
+      );
       updateRowByKey(entry.key, {
         status: 'deferred',
-        message: `${word}，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(waitMs)}）`,
+        message: `${word}，已跳过；${roundLabel}约 ${dueLabel}（剩余 ${formatDuration(waitMs)}）`,
       });
       let lastTick = Date.now();
       while (!run.cancelRequested && Date.now() < entry.dueAt) {
@@ -2645,7 +2721,7 @@ async function processDeferred(run) {
           const cur = state.results.get(entry.key);
           if (cur?.status === 'deferred') {
             updateRowByKey(entry.key, {
-              message: `${word}，已跳过；约 ${dueLabel} 自动复查（剩余 ${formatDuration(Math.max(0, entry.dueAt - Date.now()))}）`,
+              message: `${word}，已跳过；${roundLabel}约 ${dueLabel}（剩余 ${formatDuration(Math.max(0, entry.dueAt - Date.now()))}）`,
             });
           }
         }
@@ -2813,6 +2889,12 @@ async function startRun(keysOverride = null, options = {}) {
     options.unsavedRetryMs != null && Number.isFinite(Number(options.unsavedRetryMs)) && Number(options.unsavedRetryMs) >= 0
       ? Number(options.unsavedRetryMs)
       : UNSAVED_RETRY_MS;
+  const unsavedMaxRechecks =
+    options.unsavedMaxRechecks != null &&
+    Number.isFinite(Number(options.unsavedMaxRechecks)) &&
+    Number(options.unsavedMaxRechecks) >= 1
+      ? Math.floor(Number(options.unsavedMaxRechecks))
+      : UNSAVED_MAX_RECHECKS;
   syncAccountFromInputs();
   ensureTokenSaved();
   const run = {
@@ -2833,6 +2915,7 @@ async function startRun(keysOverride = null, options = {}) {
     keepTabs: new Set(),
     deferred: [],
     unsavedRetryMs,
+    unsavedMaxRechecks,
     phase: 'normal',
     cursor: -1,
     closeTab: state.settings.closeTab !== false,
@@ -2951,6 +3034,7 @@ async function startRun(keysOverride = null, options = {}) {
 
     // Files parked on an unsaved notice: wait until ~30 seconds have passed,
     // then come back and check whether they were saved (and finish updating).
+    // Still-unsaved files stay parked and are re-checked up to the limit.
     if (run.deferred.length > 0 && !run.cancelRequested && !run.abortedReason) {
       await processDeferred(run);
     }

@@ -427,6 +427,51 @@
     );
   }
 
+  /**
+   * Top-left "Main menu" button (hamburger). Figma's newer editor layout has
+   * no "Libraries" button in the Assets panel header anymore; the Manage
+   * libraries dialog is opened from Main menu → Libraries instead.
+   */
+  function findMainMenuButton(root = document) {
+    const direct = firstVisible(
+      [
+        'button[aria-label="Main menu"]',
+        'button[aria-haspopup="menu"][aria-label="Main menu"]',
+        'button[aria-label="主菜单"]',
+        'button[aria-haspopup="menu"][aria-label*="main menu" i]',
+      ],
+      root,
+      (el) => !isInsideDialog(el),
+    );
+    if (direct) return direct;
+    return (
+      all('button[aria-haspopup="menu"], [role="button"][aria-haspopup="menu"]', root).find(
+        (el) =>
+          isVisible(el) &&
+          !isInsideDialog(el) &&
+          /main menu|主菜单/i.test(`${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`),
+      ) || null
+    );
+  }
+
+  /**
+   * The "Libraries" item inside the open Main menu. Only real menu items
+   * (role=menuitem*) are considered, so group labels such as the "Libraries"
+   * heading in the Assets-panel filter menu can never be clicked.
+   */
+  function findMainMenuLibrariesItem(root = document) {
+    const items = all(
+      '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="menuitemcheckbox"]',
+      root,
+    ).filter((el) => isVisible(el) && !isInsideDialog(el));
+    return (
+      items.find((el) => {
+        const t = lc(el.textContent);
+        return t === 'libraries' || t === 'library' || t === '资源库' || t === '库';
+      }) || null
+    );
+  }
+
   function dialogScore(el) {
     if (!isVisible(el)) return -1;
     const text = lc(el.innerText || el.textContent);
@@ -937,6 +982,8 @@
       .slice(0, 4);
     return {
       hasNav: !!getNavBar(),
+      mainMenu: !!findMainMenuButton(),
+      mainMenuLibraries: !!findMainMenuLibrariesItem(),
       online: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
       visibility: document.visibilityState || '',
       loading: /\bloading\b|taking longer than expected|\bopening\b|正在加载|请稍候|正在打开|fetching/i.test(head),
@@ -955,6 +1002,9 @@
     const parts = [
       `在线=${diag.online === false ? '否' : '是'}`,
       `工具栏=${diag.hasNav ? '有' : '无'}`,
+      ...(typeof diag.mainMenu === 'boolean'
+        ? [`Main menu=${diag.mainMenu ? (diag.mainMenuLibraries ? '有(含 Libraries)' : '有') : '无'}`]
+        : []),
       `加载态=${diag.loading ? '是' : '否'}`,
       `连接异常=${diag.connectionIssue ? '是' : '否'}`,
       `可见按钮(${diag.buttonCount ?? (diag.buttons || []).length})`,
@@ -990,16 +1040,77 @@
    * "Manage libraries → Updates" directly — no need to open the Assets panel.
    * Files without pending updates have no badge button; then the Assets panel's
    * "Libraries" button is used (opening the Assets panel only if it is closed).
+   * On newer Figma layouts the Assets panel header has no "Libraries" button
+   * anymore (only a "Libraries and settings" filter menu + "Add more
+   * libraries"); the dialog is opened from Main menu → Libraries instead.
    */
   async function waitForLibrariesTrigger(logs, opts) {
     const startedAt = Date.now();
     const deadline = startedAt + (opts.assetsTimeoutMs ?? DEFAULTS.assetsTimeoutMs);
     let clickedAssets = false;
+    let clickedAssetsAt = 0;
     let sawAssets = false;
     let firstSeenAssetsAt = 0;
     let openHereClicked = false;
     let lastAuthCheck = 0;
+    let mainMenuAttemptAt = 0;
+    let mainMenuAttempts = 0;
+    let mainMenuNoItemLogged = false;
     const looksSignedOut = () => looksSignedOutPage();
+
+    /**
+     * Fallback for newer Figma layouts: open Main menu and click its
+     * "Libraries" item, then wait for the Manage libraries dialog to appear.
+     * Returns true as soon as the dialog is on screen.
+     */
+    const tryMainMenuLibraries = async () => {
+      if (findLibrariesDialog()) return true;
+      const now = Date.now();
+      if (now - mainMenuAttemptAt < 2200) return false;
+      const menuButton = findMainMenuButton();
+      if (!menuButton) return false;
+      let item = findMainMenuLibrariesItem();
+      if (!item) {
+        if (menuButton.getAttribute('aria-expanded') === 'true') {
+          // Some other menu is open (e.g. a filter menu): close it first.
+          pressEscape(menuButton);
+          await sleep(150);
+        }
+        clickEl(menuButton);
+        const until = Date.now() + 900;
+        while (Date.now() < until) {
+          if (readUnsavedState().found || findLibrariesDialog()) break;
+          item = findMainMenuLibrariesItem();
+          if (item) break;
+          await sleep(100);
+        }
+      }
+      if (!item) {
+        mainMenuAttemptAt = Date.now();
+        if (!mainMenuNoItemLogged && sawAssets) {
+          mainMenuNoItemLogged = true;
+          logs.push('已打开 Main menu，但没有找到 Libraries 菜单项。');
+        }
+        if (menuButton.isConnected && menuButton.getAttribute('aria-expanded') === 'true') {
+          pressEscape(menuButton);
+        }
+        return false;
+      }
+      mainMenuNoItemLogged = false;
+      mainMenuAttempts += 1;
+      if (mainMenuAttempts === 1) {
+        logs.push('通过 Main menu → Libraries 打开 Libraries 弹窗…');
+      }
+      mainMenuAttemptAt = Date.now();
+      clickEl(item);
+      const waitUntil = Date.now() + 1600;
+      while (Date.now() < waitUntil) {
+        if (findLibrariesDialog()) return true;
+        if (readUnsavedState().found) return false;
+        await sleep(100);
+      }
+      return !!findLibrariesDialog();
+    };
 
     while (Date.now() < deadline) {
       const unsaved = readUnsavedState();
@@ -1055,10 +1166,23 @@
             logs.push('打开 Assets 面板…');
             clickEl(assets);
             clickedAssets = true;
+            clickedAssetsAt = Date.now();
             await sleep(120);
             continue;
           }
         }
+      }
+
+      // Older Figma layouts have a "Libraries" button in the Assets panel
+      // header (found by findLibrariesButton() on the next poll); give it a
+      // short grace period before falling back to Main menu → Libraries.
+      const assetsSettled = sawAssets
+        ? clickedAssets
+          ? Date.now() - clickedAssetsAt >= 600
+          : Date.now() - firstSeenAssetsAt >= 800
+        : Date.now() - startedAt >= 1500;
+      if (assetsSettled && (await tryMainMenuLibraries())) {
+        return { ok: true, alreadyOpen: true };
       }
       await sleep(DEFAULTS.pollMs);
     }
@@ -1115,7 +1239,8 @@
       ok: false,
       state: 'ui_changed',
       diagnostics: diag,
-      message: 'Assets 面板已展开，但找不到 Libraries 入口。Figma 界面可能已改版。',
+      message:
+        'Assets 面板已展开，但找不到 Libraries 入口（也已尝试 Main menu → Libraries）。Figma 界面可能已改版。',
     };
   }
 
@@ -2298,6 +2423,8 @@
     _debug: {
       findAssetsButton,
       findLibrariesButton,
+      findMainMenuButton,
+      findMainMenuLibrariesItem,
       findLibrariesDialog,
       findOpenHereButton,
       readUnsavedState,
